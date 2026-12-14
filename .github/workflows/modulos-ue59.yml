@@ -1,0 +1,102 @@
+name: Compilar módulos de Unreal 5.9 para Android ARM64
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/modulos-ue59.yml']
+permissions: {}
+concurrency:
+  group: modulos-ue59
+  cancel-in-progress: false
+jobs:
+  validar:
+    if: github.event.repository.visibility == 'public' && github.repository == 'jhoanplatzi/Hegemonia-UE-Test'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Verificar espacio y descargar el código oficial
+        run: |
+          df -h .
+          test "$(df -B1 --output=avail . | tail -1)" -gt 65000000000
+          git clone --quiet --depth=1 --branch 5.9.0-release --single-branch https://github.com/UnrealEngine/UnrealEngine.git ue
+          cd ue
+          test "$(git rev-parse HEAD)" = 3eff67728f3af055923319b71972e86b39cc77bd
+          cat Engine/Build/Build.version Engine/Config/Android/Android_SDK.json
+          df -h .
+      - name: Verificar Android y compilar una biblioteca mínima ARM64
+        run: |
+          ndk="$ANDROID_HOME/ndk/27.2.12479018"
+          if [ ! -x "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'ndk;27.2.12479018' > "$RUNNER_TEMP/sdk.log" || { tail -c 750 "$RUNNER_TEMP/sdk.log"; exit 1; }
+          fi
+          test -e "$ANDROID_HOME/platforms/android-36/android.jar"
+          test -x "$ANDROID_HOME/build-tools/36.0.0/aapt2"
+          echo "NDKROOT=$ndk" >> "$GITHUB_ENV"
+          echo "NDK_ROOT=$ndk" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ndk" >> "$GITHUB_ENV"
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+          echo 'extern "C" int test_android() {return __ANDROID_API__;}' > "$RUNNER_TEMP/check.cpp"
+          "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang++" -shared -fPIC "$RUNNER_TEMP/check.cpp" -o "$RUNNER_TEMP/check.so"
+          file "$RUNNER_TEMP/check.so" | grep 'ARM aarch64'
+      - name: Instalar dependencias para las herramientas de Unreal
+        working-directory: ue
+        run: |
+          chmod +x Engine/Binaries/DotNET/GitDependencies/linux-x64/GitDependencies
+          opts=(--force --no-cache --threads=8)
+          for part in Win32 Win64 Windows Mac MacOS MacOSX IOS TVOS VisionOS HoloLens XboxOne PS4 PS5 LinuxArm64 MetaHuman MetaHumanCharacter CEF3 Samples Templates FeaturePacks Content Extras; do
+            opts+=("--exclude=$part")
+          done
+          bash Engine/Build/BatchFiles/Linux/GitDependencies.sh "${opts[@]}" > "$RUNNER_TEMP/deps.log" 2>&1 || { tail -c 1800 "$RUNNER_TEMP/deps.log"; exit 1; }
+          tail -c 350 "$RUNNER_TEMP/deps.log"
+          df -h .
+      - name: Compilar UnrealBuildTool y validar la plataforma Android
+        working-directory: ue
+        run: |
+          chmod +x Engine/Build/BatchFiles/*.sh Engine/Build/BatchFiles/Linux/*.sh
+          bash Engine/Build/BatchFiles/RunUBT.sh -Mode=ValidatePlatforms -Platforms=Android -OutputSDKs 2>&1 | tee "$RUNNER_TEMP/ubt.log" | tail -50
+          test -s Engine/Binaries/DotNET/UnrealBuildTool/UnrealBuildTool.dll
+          grep -F 'PlatformValidate: Android VALID' "$RUNNER_TEMP/ubt.log"
+      - name: Preparar compilación nativa
+        working-directory: ue
+        run: |
+          bash Engine/Build/BatchFiles/Linux/SetupToolchain.sh > "$RUNNER_TEMP/clang.log" 2>&1 || { tail -c 1300 "$RUNNER_TEMP/clang.log"; exit 1; }
+          df -h .
+          cat > "$RUNNER_TEMP/compile.sh" <<'SH'
+          set -euo pipefail
+          opts=()
+          for module in "$@"; do opts+=("-Module=$module"); done
+          bash Engine/Build/BatchFiles/RunUBT.sh UnrealGame Android Development -SkipUBTBuild -NoUBA -MaxParallelActions=3 -NoDebugInfo -NoHotReload -NoXGE "${opts[@]}" > "$RUNNER_TEMP/build.log" 2>&1 || {
+            grep -iE 'error|exception|unable|missing' "$RUNNER_TEMP/build.log" | cut -c1-240 | head -20 || true
+            tail -20 "$RUNNER_TEMP/build.log" | cut -c1-240
+            exit 1
+          }
+          tail -10 "$RUNNER_TEMP/build.log" | cut -c1-220
+          for module in "$@"; do
+            obj=$(find Engine/Intermediate/Build/Android -type f -ipath "*/$module/*.o" -print -quit)
+            test -n "$obj"
+            file "$obj" | grep -E 'ARM aarch64|LLVM IR'
+            echo "Verificado $module en Android" >> "$GITHUB_STEP_SUMMARY"
+          done
+          df -h .
+          SH
+      - name: Compilar Core
+        working-directory: ue
+        run: bash "$RUNNER_TEMP/compile.sh" Core
+      - name: Compilar CoreUObject
+        working-directory: ue
+        run: bash "$RUNNER_TEMP/compile.sh" CoreUObject
+      - name: Compilar RHI y RenderCore
+        working-directory: ue
+        run: bash "$RUNNER_TEMP/compile.sh" RHI RenderCore
+      - name: Compilar VulkanRHI
+        working-directory: ue
+        run: bash "$RUNNER_TEMP/compile.sh" VulkanRHI
+      - name: Registrar el espacio final
+        if: always()
+        run: |
+          df -h .
+          free -h
+          echo 'Prueba de módulos. No se genera un APK ni se conserva el motor.' >> "$GITHUB_STEP_SUMMARY"
