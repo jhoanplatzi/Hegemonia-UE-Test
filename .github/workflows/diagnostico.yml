@@ -1,0 +1,44 @@
+name: Medir espacio para Orinoco UE 5.9
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/diagnostico.yml']
+permissions: {}
+jobs:
+  medir:
+    if: github.event.repository.visibility == 'public'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Medir recursos sin descargar el motor
+        env:
+          PROJECT_VISIBILITY: ${{ github.event.repository.visibility }}
+        shell: bash
+        run: |
+          set -eu
+          test "$PROJECT_VISIBILITY" = public
+          {
+            echo "## Diagnóstico Linux para Android"
+            echo "Procesadores disponibles $(nproc)"
+            echo '~~~'
+            free -h
+            df -h "$GITHUB_WORKSPACE" /mnt
+            echo "SDK Android preinstalado"
+            for dir in platforms ndk build-tools; do
+              echo "$dir"
+              ls -1 "$ANDROID_HOME/$dir" || true
+            done
+            echo "Tamaños de herramientas opcionales. Sin eliminar archivos."
+            du -sh /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost 2>/dev/null || true
+            echo '~~~'
+            python3 - <<'PY'
+          import os, shutil
+          available = shutil.disk_usage(os.environ['GITHUB_WORKSPACE']).free
+          deps = 39908096205
+          print(f"Espacio libre real {available/1e9:.2f} GB")
+          print(f"Dependencias del filtro experimental {deps/1e9:.2f} GB")
+          print(f"Margen antes del código, objetos, SDK y APK {(available-deps)/1e9:.2f} GB")
+          print("Un margen positivo por sí solo no garantiza que se pueda compilar.")
+          PY
+          } | tee -a "$GITHUB_STEP_SUMMARY"
