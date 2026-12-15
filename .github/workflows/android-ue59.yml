@@ -7,11 +7,125 @@ on:
 permissions:
   contents: write
 concurrency:
-  group: android-ue59
+  group: android-ue59-${{ contains(github.event.head_commit.message, '[drive-test]') }}
   cancel-in-progress: false
 jobs:
+  verificar_drive:
+    if: github.event_name == 'push' && contains(github.event.head_commit.message, '[drive-test]') && github.ref == 'refs/heads/main' && github.actor == 'jhoanplatzi' && github.event.repository.visibility == 'public' && github.repository == 'jhoanplatzi/Hegemonia-UE-Test'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      DRAFT_ID: '483920512'
+      DRIVE_ONLY: '1'
+      UE_CACHE: 'editor-linux-3eff677-v1'
+      EXPECTED: '31140ab417a42b4db1764f34acb56dab10f38eb5c370c9cd13a54f37f0f83b36' 
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Recibir el proyecto cifrado
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          /usr/bin/python3 - <<'PY'
+          from pathlib import Path
+          import os,time,subprocess,json,hashlib,base64,zipfile
+          from cryptography.hazmat.primitives import hashes,serialization
+          from cryptography.hazmat.primitives.asymmetric import rsa,padding
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          os.umask(0o077)
+          repo='repos/'+os.environ['GITHUB_REPOSITORY']
+          release=repo+'/releases/'+os.environ['DRAFT_ID']
+          def state():
+           info=json.loads(subprocess.check_output(['gh','api',release]))
+           assert info['draft'] and not info['published_at']
+           return info
+          state()
+          key=rsa.generate_private_key(public_exponent=65537,key_size=3072)
+          msg=dict(run=os.environ['GITHUB_RUN_ID'],attempt=os.environ['GITHUB_RUN_ATTEMPT'],public=key.public_key().public_bytes(serialization.Encoding.PEM,serialization.PublicFormat.SubjectPublicKeyInfo).decode())
+          subprocess.run(['gh','api','-X','PATCH',release,'--input','-','--silent'],input=json.dumps(dict(body=json.dumps(msg),draft=True)).encode(),check=True)
+          for _ in range(90):
+           data=json.loads(state()['body'])
+           if data.get('wrapped'):break
+           time.sleep(10)
+          else:raise SystemExit('No se recibió el proyecto cifrado.')
+          assert data['run']==msg['run'] and data['attempt']==msg['attempt']
+          secret=key.decrypt(base64.b64decode(data['wrapped']),padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+          if 'drive' in data:
+           from urllib.parse import urlsplit
+           from urllib.request import urlopen,build_opener,HTTPRedirectHandler
+           class NoRedirect(HTTPRedirectHandler):
+            def redirect_request(self,*args):return None
+           def download(url,digest,limit):
+            u=urlsplit(url)
+            assert u.scheme=='https' and u.hostname.endswith('.oaiusercontent.com') and not u.username and not u.password
+            try:
+             with build_opener(NoRedirect).open(url,timeout=80) as resp:payload=resp.read(limit+1)
+            except Exception:raise SystemExit('No se pudo recuperar la copia temporal de Drive')
+            assert len(payload)<=limit and hashlib.sha256(payload).hexdigest()==digest
+            return payload
+           block=base64.b64decode(data['drive'])
+           urls=json.loads(AESGCM(secret).decrypt(block[:12],block[12:],msg['run'].encode()))
+           raw=download(urls[0],'8f1e15f73a3c8d1d3c9052a6ff9ab0be3a2483993517a1ddac11e8e749798645',20000000)
+           cache=download(urls[1],'e17e5c4060613d5f802e9c5b0b51ee87617fa9ee3c6b5d1097ecf8fa13702512',100000000)
+           (Path(os.environ['RUNNER_TEMP'])/'49644972842-1-gradle.aes').write_bytes(cache)
+           print('Copias de Drive recibidas y verificadas')
+          else:
+           assert os.environ.get('DRIVE_ONLY')!='1'
+           raw=bytearray()
+           for sha in data['ids']:
+            assert len(sha)==40 and all(c in '0123456789abcdef' for c in sha)
+            blob=json.loads(subprocess.check_output(['gh','api',repo+'/git/blobs/'+sha]))
+            raw.extend(base64.b64decode(blob['content']))
+          content=AESGCM(secret).decrypt(bytes(raw[:12]),bytes(raw[12:]),b'project')
+          assert hashlib.sha256(content).hexdigest()==os.environ['EXPECTED']
+          tmp=Path(os.environ['RUNNER_TEMP'])
+          (tmp/'session.bin').write_bytes(secret)
+          import io
+          with zipfile.ZipFile(io.BytesIO(content)) as z:z.extractall('project')
+          print('Proyecto descifrado y verificado')
+          PY
+
+      - name: Comprobar el proyecto y restaurar Gradle desde Drive
+        run: |
+          python3 project/Art/check.py > "$RUNNER_TEMP/check.log" 2>&1
+          cat > "$RUNNER_TEMP/test.py" <<'PY'
+          """Restore a verified Drive copy of a Hegemonía Gradle cache into a fresh Gradle home."""
+          import argparse
+          import hashlib
+          import io
+          from pathlib import Path
+          import tarfile
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+          def restore(archive, key, digest, home):
+              raw = archive.read_bytes()
+              if hashlib.sha256(raw).hexdigest() != digest:
+                  raise ValueError("La copia de Drive no coincide con la de GitHub")
+              data = AESGCM(key.read_bytes()).decrypt(raw[:12], raw[12:], archive.name.encode())
+              target = home / 'caches'
+              if (target / 'modules-2').exists():
+                  raise FileExistsError("Utiliza una carpeta de Gradle nueva")
+              with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as cache:
+                  for item in cache:
+                      path = Path(item.name)
+                      if (not path.parts or path.parts[0] != 'modules-2' or '..' in path.parts
+                              or not (item.isfile() or item.isdir())):
+                          raise ValueError("Entrada no válida en la caché")
+                  cache.extractall(target, filter='data')
+
+          if __name__ == '__main__':
+              parser = argparse.ArgumentParser(description=__doc__)
+              for arg in ('archive','key','sha256','home'):
+                  parser.add_argument(arg, type=str if arg == 'sha256' else Path)
+              args = parser.parse_args()
+              restore(args.archive, args.key, args.sha256, args.home)
+          PY
+          /usr/bin/python3 "$RUNNER_TEMP/test.py" "$RUNNER_TEMP/49644972842-1-gradle.aes" "$RUNNER_TEMP/session.bin" e17e5c4060613d5f802e9c5b0b51ee87617fa9ee3c6b5d1097ecf8fa13702512 "$RUNNER_TEMP/check-gradle"
+          test "$(find "$RUNNER_TEMP/check-gradle" -name '*.jar' | wc -l)" -eq 125
+          echo "Drive verificado. Proyecto y 125 bibliotecas de Gradle." >> "$GITHUB_STEP_SUMMARY"
   compilar:
-    if: github.ref == 'refs/heads/main' && github.actor == 'jhoanplatzi' && github.event.repository.visibility == 'public' && github.repository == 'jhoanplatzi/Hegemonia-UE-Test'
+    if: (github.event_name != 'push' || !contains(github.event.head_commit.message, '[drive-test]')) && github.ref == 'refs/heads/main' && github.actor == 'jhoanplatzi' && github.event.repository.visibility == 'public' && github.repository == 'jhoanplatzi/Hegemonia-UE-Test'
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     env:
@@ -50,11 +164,32 @@ jobs:
           else:raise SystemExit('No se recibió el proyecto cifrado.')
           assert data['run']==msg['run'] and data['attempt']==msg['attempt']
           secret=key.decrypt(base64.b64decode(data['wrapped']),padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
-          raw=bytearray()
-          for sha in data['ids']:
-           assert len(sha)==40 and all(c in '0123456789abcdef' for c in sha)
-           blob=json.loads(subprocess.check_output(['gh','api',repo+'/git/blobs/'+sha]))
-           raw.extend(base64.b64decode(blob['content']))
+          if 'drive' in data:
+           from urllib.parse import urlsplit
+           from urllib.request import urlopen,build_opener,HTTPRedirectHandler
+           class NoRedirect(HTTPRedirectHandler):
+            def redirect_request(self,*args):return None
+           def download(url,digest,limit):
+            u=urlsplit(url)
+            assert u.scheme=='https' and u.hostname.endswith('.oaiusercontent.com') and not u.username and not u.password
+            try:
+             with build_opener(NoRedirect).open(url,timeout=80) as resp:payload=resp.read(limit+1)
+            except Exception:raise SystemExit('No se pudo recuperar la copia temporal de Drive')
+            assert len(payload)<=limit and hashlib.sha256(payload).hexdigest()==digest
+            return payload
+           block=base64.b64decode(data['drive'])
+           urls=json.loads(AESGCM(secret).decrypt(block[:12],block[12:],msg['run'].encode()))
+           raw=download(urls[0],'8f1e15f73a3c8d1d3c9052a6ff9ab0be3a2483993517a1ddac11e8e749798645',20000000)
+           cache=download(urls[1],'e17e5c4060613d5f802e9c5b0b51ee87617fa9ee3c6b5d1097ecf8fa13702512',100000000)
+           (Path(os.environ['RUNNER_TEMP'])/'49644972842-1-gradle.aes').write_bytes(cache)
+           print('Copias de Drive recibidas y verificadas')
+          else:
+           assert os.environ.get('DRIVE_ONLY')!='1'
+           raw=bytearray()
+           for sha in data['ids']:
+            assert len(sha)==40 and all(c in '0123456789abcdef' for c in sha)
+            blob=json.loads(subprocess.check_output(['gh','api',repo+'/git/blobs/'+sha]))
+            raw.extend(base64.b64decode(blob['content']))
           content=AESGCM(secret).decrypt(bytes(raw[:12]),bytes(raw[12:]),b'project')
           assert hashlib.sha256(content).hexdigest()==os.environ['EXPECTED']
           tmp=Path(os.environ['RUNNER_TEMP'])
@@ -209,6 +344,7 @@ jobs:
           DRIVE_TOKEN: ${{ secrets.UE_DRIVE_TOKEN }}
           DRIVE_FOLDER: ${{ secrets.UE_DRIVE_FOLDER }}
         run: |
+          test ! -f "$RUNNER_TEMP/49644972842-1-gradle.aes" || exit 0
           test -n "$DRIVE_FOLDER" || exit 0
           bash "$RUNNER_TEMP/drive.sh" copyto ue:49644972842-1-gradle.aes "$RUNNER_TEMP/49644972842-1-gradle.aes"
       - name: Verificar Gradle y preparar dependencias Android antes de compilar
