@@ -62,6 +62,61 @@ jobs:
           with zipfile.ZipFile(io.BytesIO(content)) as z:z.extractall('project')
           print('Proyecto descifrado y verificado')
           PY
+      - name: Verificar Gradle y preparar dependencias Android antes de compilar
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          export GRADLE_USER_HOME="$HOME/.gradle"
+          echo "GRADLE_USER_HOME=$GRADLE_USER_HOME" >> "$GITHUB_ENV"
+          mkdir -p "$GRADLE_USER_HOME/init.d" "$RUNNER_TEMP/probe"
+          cd "$RUNNER_TEMP/probe"
+          curl --retry 3 -fsSL https://services.gradle.org/distributions/gradle-8.13-bin.zip -o gradle.zip
+          echo '20f1b1176237254a6fc204d8434196fa11a4cfb387567519c61556e8710aed78  gradle.zip' | sha256sum -c -
+          unzip -q gradle.zip
+          cat > "$GRADLE_USER_HOME/init.d/central.gradle" <<'GROOVY'
+          def mirror = { repos ->
+              repos.withType(org.gradle.api.artifacts.repositories.MavenArtifactRepository).all { r ->
+                  if (r.url?.host in ['repo.maven.apache.org','repo1.maven.org']) {
+                      r.setUrl('https://maven-central.storage-download.googleapis.com/maven2/')
+                  }
+              }
+          }
+          beforeSettings { s ->
+              mirror(s.pluginManagement.repositories)
+              mirror(s.dependencyResolutionManagement.repositories)
+          }
+          beforeProject { p ->
+              mirror(p.buildscript.repositories)
+              mirror(p.repositories)
+          }
+          GROOVY
+          echo "rootProject.name = 'probe'" > settings.gradle
+          cat > build.gradle <<'GROOVY'
+          buildscript {
+              repositories { google(); mavenCentral() }
+              dependencies { classpath 'com.android.tools.build:gradle:8.13.0' }
+          }
+          GROOVY
+          probe() {
+            ./gradle-8.13/bin/gradle --no-daemon --max-workers=3 help
+          }
+          probe || { sleep 20; probe; }
+          du -sh "$GRADLE_USER_HOME/caches/modules-2"
+          tar -C "$GRADLE_USER_HOME/caches" --exclude='*.lock' --exclude='gc.properties' -czf "$RUNNER_TEMP/modules.tgz" modules-2
+          /usr/bin/python3 - <<'PY'
+          import json,sys,os,subprocess
+          from pathlib import Path
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          temp=Path(os.environ['RUNNER_TEMP'])
+          info=json.loads(subprocess.check_output(['gh','api','repos/'+os.environ['GITHUB_REPOSITORY']+'/releases/'+os.environ['DRAFT_ID']]))
+          assert info['draft'] and not info['published_at']
+          name=f"{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}-gradle.aes"
+          nonce=os.urandom(12)
+          out=temp/name
+          out.write_bytes(nonce+AESGCM((temp/'session.bin').read_bytes()).encrypt(nonce,(temp/'modules.tgz').read_bytes(),name.encode()))
+          subprocess.run(['gh','release','upload',info['tag_name'],str(out),'-R',os.environ['GITHUB_REPOSITORY']],check=True)
+          PY
       - name: Verificar espacio y descargar el código oficial
         run: |
           df -h .
