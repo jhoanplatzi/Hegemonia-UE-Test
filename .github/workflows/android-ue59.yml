@@ -16,7 +16,7 @@ jobs:
     timeout-minutes: 355
     env:
       DRAFT_ID: '483046646'
-      EXPECTED: '8fa77387643d8e619c7f78ec32d9c2c126735754746c75891adb248d6fdd242f' 
+      EXPECTED: '31140ab417a42b4db1764f34acb56dab10f38eb5c370c9cd13a54f37f0f83b36' 
     defaults:
       run:
         shell: bash
@@ -131,6 +131,7 @@ jobs:
           source "$RUNNER_TEMP/private.sh"
           python3 project/Art/check.py
           python3 project/Art/check_bridge.py "$RUNNER_TEMP/bridge"
+          bash "$batch/RunUAT.sh" -List
       - name: Compilar el juego para Android
         run: |
           source "$RUNNER_TEMP/private.sh"
