@@ -16,7 +16,7 @@ jobs:
     timeout-minutes: 355
     env:
       DRAFT_ID: '483046646'
-      EXPECTED: '5f7b52176ea5ed958d0d8e00faa8893d81e0cb5f5f2d09e16900d2fc2712e283' 
+      EXPECTED: '8fa77387643d8e619c7f78ec32d9c2c126735754746c75891adb248d6fdd242f' 
     defaults:
       run:
         shell: bash
@@ -142,6 +142,16 @@ jobs:
             bash "$batch/RunUBT.sh" "$target" Linux Development -NoDebugInfo -NoUBA -MaxParallelActions=4 -SkipUBTBuild
           done
           bash "$batch/RunUBT.sh" HegemoniaEditor Linux Development "-Project=$project" -NoUBA -MaxParallelActions=4 -NoDebugInfo -SkipUBTBuild
+      - name: Liberar objetos temporales ya enlazados
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          for root in ('ue/Engine','project'):
+              for build in Path(root).rglob('Intermediate/Build'):
+                  for obj in build.rglob('*'):
+                      if obj.is_file() and obj.suffix in ('.o','.gch','.pch'):obj.unlink()
+          PY
+          df -h .
       - name: Generar los materiales
         run: |
           source "$RUNNER_TEMP/private.sh"
@@ -151,7 +161,11 @@ jobs:
       - name: Cocinar contenido y empaquetar APK
         run: |
           source "$RUNNER_TEMP/private.sh"
+          export GRADLE_OPTS="-Dorg.gradle.daemon=false -Dorg.gradle.workers.max=3"
+          package_game() {
           bash "$batch/RunUAT.sh" BuildCookRun "-project=$project" -noP4 -platform=Android -cookflavor=ASTC -clientconfig=Development -skipbuildeditor -nocompileeditor -cook -map=/Engine/Maps/Entry -stage -pak -package -archive "-archivedirectory=$GITHUB_WORKSPACE/project/Salida" -utf8output
+          }
+          package_game || { sleep 15; package_game; }
           apk=$(find project/Salida -name '*.apk' -print -quit)
           test -s "$apk"
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$apk"
