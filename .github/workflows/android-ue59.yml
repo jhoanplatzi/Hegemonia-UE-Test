@@ -1,0 +1,185 @@
+name: Hegemonía 5.9 · APK Android ARM64
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/android-ue59.yml']
+permissions:
+  contents: write
+concurrency:
+  group: android-ue59
+  cancel-in-progress: false
+jobs:
+  compilar:
+    if: github.ref == 'refs/heads/main' && github.actor == 'jhoanplatzi' && github.event.repository.visibility == 'public' && github.repository == 'jhoanplatzi/Hegemonia-UE-Test'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    env:
+      DRAFT_ID: '483046646'
+      EXPECTED: '5f7b52176ea5ed958d0d8e00faa8893d81e0cb5f5f2d09e16900d2fc2712e283' 
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Recibir el proyecto cifrado
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          /usr/bin/python3 - <<'PY'
+          from pathlib import Path
+          import os,time,subprocess,json,hashlib,base64,zipfile
+          from cryptography.hazmat.primitives import hashes,serialization
+          from cryptography.hazmat.primitives.asymmetric import rsa,padding
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          os.umask(0o077)
+          repo='repos/'+os.environ['GITHUB_REPOSITORY']
+          release=repo+'/releases/'+os.environ['DRAFT_ID']
+          def state():
+           info=json.loads(subprocess.check_output(['gh','api',release]))
+           assert info['draft'] and not info['published_at']
+           return info
+          state()
+          key=rsa.generate_private_key(public_exponent=65537,key_size=3072)
+          msg=dict(run=os.environ['GITHUB_RUN_ID'],attempt=os.environ['GITHUB_RUN_ATTEMPT'],public=key.public_key().public_bytes(serialization.Encoding.PEM,serialization.PublicFormat.SubjectPublicKeyInfo).decode())
+          subprocess.run(['gh','api','-X','PATCH',release,'--input','-','--silent'],input=json.dumps(dict(body=json.dumps(msg),draft=True)).encode(),check=True)
+          for _ in range(90):
+           data=json.loads(state()['body'])
+           if data.get('wrapped'):break
+           time.sleep(10)
+          else:raise SystemExit('No se recibió el proyecto cifrado.')
+          assert data['run']==msg['run'] and data['attempt']==msg['attempt']
+          secret=key.decrypt(base64.b64decode(data['wrapped']),padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+          raw=bytearray()
+          for sha in data['ids']:
+           assert len(sha)==40 and all(c in '0123456789abcdef' for c in sha)
+           blob=json.loads(subprocess.check_output(['gh','api',repo+'/git/blobs/'+sha]))
+           raw.extend(base64.b64decode(blob['content']))
+          content=AESGCM(secret).decrypt(bytes(raw[:12]),bytes(raw[12:]),b'project')
+          assert hashlib.sha256(content).hexdigest()==os.environ['EXPECTED']
+          tmp=Path(os.environ['RUNNER_TEMP'])
+          (tmp/'session.bin').write_bytes(secret)
+          import io
+          with zipfile.ZipFile(io.BytesIO(content)) as z:z.extractall('project')
+          print('Proyecto descifrado y verificado')
+          PY
+      - name: Verificar espacio y descargar el código oficial
+        run: |
+          df -h .
+          test "$(df -B1 --output=avail . | tail -1)" -gt 65000000000
+          git clone --quiet --depth=1 --branch 5.9.0-release --single-branch https://github.com/UnrealEngine/UnrealEngine.git ue
+          cd ue
+          test "$(git rev-parse HEAD)" = 3eff67728f3af055923319b71972e86b39cc77bd
+          cat Engine/Build/Build.version Engine/Config/Android/Android_SDK.json
+          df -h .
+      - name: Verificar Android y compilar una biblioteca mínima ARM64
+        run: |
+          ndk="$ANDROID_HOME/ndk/27.2.12479018"
+          if [ ! -x "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'ndk;27.2.12479018' > "$RUNNER_TEMP/sdk.log" || { tail -c 750 "$RUNNER_TEMP/sdk.log"; exit 1; }
+          fi
+          test -e "$ANDROID_HOME/platforms/android-36/android.jar"
+          test -x "$ANDROID_HOME/build-tools/36.0.0/aapt2"
+          echo "NDKROOT=$ndk" >> "$GITHUB_ENV"
+          echo "NDK_ROOT=$ndk" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ndk" >> "$GITHUB_ENV"
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+          echo 'extern "C" int test_android() {return __ANDROID_API__;}' > "$RUNNER_TEMP/check.cpp"
+          "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang++" -shared -fPIC "$RUNNER_TEMP/check.cpp" -o "$RUNNER_TEMP/check.so"
+          file "$RUNNER_TEMP/check.so" | grep 'ARM aarch64'
+      - name: Instalar dependencias para las herramientas de Unreal
+        working-directory: ue
+        run: |
+          chmod +x Engine/Binaries/DotNET/GitDependencies/linux-x64/GitDependencies
+          opts=(--force --no-cache --threads=8)
+          for part in Win32 Win64 Windows Mac MacOS MacOSX IOS TVOS VisionOS HoloLens XboxOne PS4 PS5 LinuxArm64 Samples Templates FeaturePacks; do
+            opts+=("--exclude=$part")
+          done
+          bash Engine/Build/BatchFiles/Linux/GitDependencies.sh "${opts[@]}" > "$RUNNER_TEMP/deps.log" 2>&1 || { tail -c 1800 "$RUNNER_TEMP/deps.log"; exit 1; }
+          tail -c 350 "$RUNNER_TEMP/deps.log"
+          df -h .
+      - name: Compilar UnrealBuildTool y validar la plataforma Android
+        working-directory: ue
+        run: |
+          find Engine/Build/BatchFiles -name "*.sh" -exec chmod +x {} +
+          bash Engine/Build/BatchFiles/RunUBT.sh -Mode=ValidatePlatforms -Platforms=Android -OutputSDKs 2>&1 | tee "$RUNNER_TEMP/ubt.log" | tail -50
+          test -s Engine/Binaries/DotNET/UnrealBuildTool/UnrealBuildTool.dll
+          grep -F 'PlatformValidate: Android VALID' "$RUNNER_TEMP/ubt.log"
+      - name: Preparar compilación nativa
+        working-directory: ue
+        run: |
+          bash Engine/Build/BatchFiles/Linux/SetupToolchain.sh > "$RUNNER_TEMP/clang.log" 2>&1 || { tail -c 1300 "$RUNNER_TEMP/clang.log"; exit 1; }
+          df -h .
+      - name: Validar recursos y preparar las herramientas
+        run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          echo "$JAVA_HOME/bin" >> "$GITHUB_PATH"
+          mkdir -p "$HOME/.config/Unreal Engine/UnrealBuildTool"
+          cat > "$HOME/.config/Unreal Engine/UnrealBuildTool/BuildConfiguration.xml" <<'XML'
+          <Configuration xmlns="https://www.unrealengine.com/BuildConfiguration">
+           <BuildConfiguration><MaxParallelActions>4</MaxParallelActions><bAllowUBAExecutor>false</bAllowUBAExecutor></BuildConfiguration>
+          </Configuration>
+          XML
+          cat > "$RUNNER_TEMP/private.sh" <<'SH'
+          set -eo pipefail
+          export UE_ROOT="$GITHUB_WORKSPACE/ue"
+          project="$GITHUB_WORKSPACE/project/Hegemonia.uproject"
+          batch="$UE_ROOT/Engine/Build/BatchFiles"
+          log="$RUNNER_TEMP/private.log"
+          trap 'df -h .; free -h' EXIT
+          exec >> "$log" 2>&1
+          SH
+          source "$RUNNER_TEMP/private.sh"
+          python3 project/Art/check.py
+          python3 project/Art/check_bridge.py "$RUNNER_TEMP/bridge"
+      - name: Compilar el juego para Android
+        run: |
+          source "$RUNNER_TEMP/private.sh"
+          bash "$batch/RunUBT.sh" Hegemonia Android Development "-Project=$project" -SkipUBTBuild -SkipDeploy -NoUBA -MaxParallelActions=4 -NoDebugInfo -NoHotReload -NoXGE
+      - name: Compilar ShaderCompileWorker y el editor para Linux
+        run: |
+          source "$RUNNER_TEMP/private.sh"
+          for target in ShaderCompileWorker UnrealPak; do
+            bash "$batch/RunUBT.sh" "$target" Linux Development -NoDebugInfo -NoUBA -MaxParallelActions=4 -SkipUBTBuild
+          done
+          bash "$batch/RunUBT.sh" HegemoniaEditor Linux Development "-Project=$project" -NoUBA -MaxParallelActions=4 -NoDebugInfo -SkipUBTBuild
+      - name: Generar los materiales
+        run: |
+          source "$RUNNER_TEMP/private.sh"
+          editor="$UE_ROOT/Engine/Binaries/Linux/UnrealEditor"
+          "$editor" "$project" -run=pythonscript "-script=$GITHUB_WORKSPACE/project/Art/materials.py" -unattended -nullrhi -nosplash -stdout
+          for mat in Ocean Sky Hull; do test -s "project/Content/SeaMaterials/$mat.uasset"; done
+      - name: Cocinar contenido y empaquetar APK
+        run: |
+          source "$RUNNER_TEMP/private.sh"
+          bash "$batch/RunUAT.sh" BuildCookRun "-project=$project" -noP4 -platform=Android -cookflavor=ASTC -clientconfig=Development -skipbuildeditor -nocompileeditor -cook -map=/Engine/Maps/Entry -stage -pak -package -archive "-archivedirectory=$GITHUB_WORKSPACE/project/Salida" -utf8output
+          apk=$(find project/Salida -name '*.apk' -print -quit)
+          test -s "$apk"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$apk"
+          unzip -Z1 "$apk" | grep -Fx assets/index.html
+          unzip -Z1 "$apk" | grep -E '^lib/arm64-v8a/.*[.]so$'
+          echo READY=yes >> "$GITHUB_ENV"
+      - name: Devolver archivos cifrados al borrador
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          /usr/bin/python3 - <<'PY'
+          import json,sys,os,subprocess
+          from pathlib import Path
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          temp=Path(os.environ['RUNNER_TEMP'])
+          if not (temp/'session.bin').exists():sys.exit(0)
+          info=json.loads(subprocess.check_output(['gh','api','repos/'+os.environ['GITHUB_REPOSITORY']+'/releases/'+os.environ['DRAFT_ID']]))
+          assert info['draft'] and not info['published_at']
+          def send(kind,data):
+           name=f"{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}-{kind}.aes"
+           nonce=os.urandom(12)
+           out=temp/name
+           out.write_bytes(nonce+AESGCM((temp/'session.bin').read_bytes()).encrypt(nonce,data,name.encode()))
+           subprocess.run(['gh','release','upload',info['tag_name'],str(out),'-R',os.environ['GITHUB_REPOSITORY']],check=True)
+          log=temp/'private.log'
+          if log.exists():send('log',log.read_bytes()[-4000000:])
+          if os.environ.get('READY')=='yes':
+           apk=next(Path('project/Salida').rglob('*.apk'))
+           send('apk',apk.read_bytes())
+          PY
