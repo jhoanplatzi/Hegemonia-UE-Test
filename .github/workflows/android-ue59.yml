@@ -90,8 +90,9 @@ jobs:
         working-directory: ue
         run: |
           chmod +x Engine/Binaries/DotNET/GitDependencies/linux-x64/GitDependencies
+          printf '%s\n' '/Engine/Source/ThirdParty/**/IOS/**' '/Engine/Build/IOS/**' >> .gitdepsignore
           opts=(--force --no-cache --threads=8)
-          for part in Win32 Win64 Windows Mac MacOS MacOSX IOS TVOS VisionOS HoloLens XboxOne PS4 PS5 LinuxArm64 Samples Templates FeaturePacks; do
+          for part in Win32 Win64 Windows Mac MacOS MacOSX TVOS VisionOS HoloLens XboxOne PS4 PS5 LinuxArm64 Samples Templates FeaturePacks; do
             opts+=("--exclude=$part")
           done
           bash Engine/Build/BatchFiles/Linux/GitDependencies.sh "${opts[@]}" > "$RUNNER_TEMP/deps.log" 2>&1 || { tail -c 1800 "$RUNNER_TEMP/deps.log"; exit 1; }
