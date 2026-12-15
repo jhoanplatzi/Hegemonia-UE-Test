@@ -16,6 +16,7 @@ jobs:
     timeout-minutes: 355
     env:
       DRAFT_ID: '483046646'
+      UE_CACHE: 'editor-linux-3eff677-v1'
       EXPECTED: '31140ab417a42b4db1764f34acb56dab10f38eb5c370c9cd13a54f37f0f83b36' 
     defaults:
       run:
@@ -62,6 +63,154 @@ jobs:
           with zipfile.ZipFile(io.BytesIO(content)) as z:z.extractall('project')
           print('Proyecto descifrado y verificado')
           PY
+      - name: Preparar recuperación de cachés privadas
+        run: |
+          cat > "$RUNNER_TEMP/restore.py" <<'PY'
+          """Restore a verified Drive copy of a Hegemonía Gradle cache into a fresh Gradle home."""
+          import argparse
+          import hashlib
+          import io
+          from pathlib import Path
+          import tarfile
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+          def restore(archive, key, digest, home):
+              raw = archive.read_bytes()
+              if hashlib.sha256(raw).hexdigest() != digest:
+                  raise ValueError("La copia de Drive no coincide con la de GitHub")
+              data = AESGCM(key.read_bytes()).decrypt(raw[:12], raw[12:], archive.name.encode())
+              target = home / 'caches'
+              if (target / 'modules-2').exists():
+                  raise FileExistsError("Utiliza una carpeta de Gradle nueva")
+              with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as cache:
+                  for item in cache:
+                      path = Path(item.name)
+                      if (not path.parts or path.parts[0] != 'modules-2' or '..' in path.parts
+                              or not (item.isfile() or item.isdir())):
+                          raise ValueError("Entrada no válida en la caché")
+                  cache.extractall(target, filter='data')
+
+          if __name__ == '__main__':
+              parser = argparse.ArgumentParser(description=__doc__)
+              for arg in ('archive','key','sha256','home'):
+                  parser.add_argument(arg, type=str if arg == 'sha256' else Path)
+              args = parser.parse_args()
+              restore(args.archive, args.key, args.sha256, args.home)
+          PY
+          cat > "$RUNNER_TEMP/editor.py" <<'PY'
+          """Authenticated, bounded Linux editor snapshot. All paths relative to GITHUB_WORKSPACE."""
+          from pathlib import Path
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          import os, sys, tarfile, hashlib, subprocess, shutil, tempfile
+
+          temp = Path(os.environ['RUNNER_TEMP'])
+          store = temp / 'ue-cache'
+          key = (temp/'session.bin').read_bytes()
+          cipher = AESGCM(key)
+          version = os.environ['UE_CACHE'].encode()
+          required = ['ue/Engine/Binaries/Linux/'+n for n in ('UnrealEditor','UnrealPak','ShaderCompileWorker')]
+          required.append('project/Binaries/Linux/libUnrealEditor-Hegemonia.so')
+          limit = 6500 * 1024**2
+          block = 32 * 1024**2
+
+          def allowed(p):
+              return (not p.is_absolute() and '..' not in p.parts and
+                      p.parts[:1] in [('project',),('ue',)] and '/Binaries/Linux/' in '/'+str(p)+'/')
+
+          def save():
+              for item in required:
+                  if not Path(item).is_file(): raise ValueError('Falta un binario del editor')
+              store.mkdir(exist_ok=True)
+              files = []
+              for root in ('ue/Engine','project'):
+                  for folder in Path(root).rglob('Binaries/Linux'):
+                      if folder.is_symlink(): continue
+                      for p in folder.rglob('*'):
+                          if p.is_file() and not p.is_symlink() and p.suffix not in ('.debug','.sym'):
+                              files.append(str(p))
+              if shutil.disk_usage(temp).free < limit + 3*1024**3: raise ValueError('Espacio insuficiente')
+              listing = temp/'editor-files'
+              listing.write_bytes(b''.join(os.fsencode(x)+b'\0' for x in sorted(set(files))))
+              with subprocess.Popen(['tar','-I','zstd -T2 -3','-cf','-','--null','-T',str(listing)],stdout=subprocess.PIPE) as proc:
+                  n = total = 0
+                  tag = os.urandom(16)
+                  while True:
+                      data = proc.stdout.read(block)
+                      if not data: break
+                      total += len(data)
+                      if total > limit:
+                          proc.kill()
+                          raise ValueError('La caché excede el límite')
+                      nonce = os.urandom(12)
+                      (store/str(n)).write_bytes(nonce+cipher.encrypt(nonce,data,version+tag+n.to_bytes(4,'big')))
+                      n += 1
+                  if proc.wait(): raise ValueError('Error de compresión')
+              nonce = os.urandom(12)
+              (store/'complete').write_bytes(nonce+cipher.encrypt(nonce,tag+n.to_bytes(4,'big'),version))
+              print('Editor cifrado:',total,'bytes')
+
+          def restore():
+              header = (store/'complete').read_bytes()
+              info = cipher.decrypt(header[:12],header[12:],version)
+              tag, n = info[:16], int.from_bytes(info[16:],'big')
+              assert 0 < n <= limit//block+1
+              with tempfile.TemporaryDirectory(dir=temp) as tmp:
+                  dest = Path(tmp)
+                  with subprocess.Popen(['zstd','-dc'],stdin=subprocess.PIPE,stdout=subprocess.PIPE) as proc:
+                      # Feed authenticated chunks while tar reads the decompressed stream.
+                      import threading
+                      failures=[]
+                      def feed():
+                          try:
+                              for i in range(n):
+                                  b=(store/str(i)).read_bytes()
+                                  proc.stdin.write(cipher.decrypt(b[:12],b[12:],version+tag+i.to_bytes(4,'big')))
+                          except Exception as exc: failures.append(exc)
+                          finally: proc.stdin.close()
+                      worker=threading.Thread(target=feed)
+                      worker.start()
+                      try:
+                          with tarfile.open(fileobj=proc.stdout,mode='r|') as archive:
+                              for item in archive:
+                                  if not item.isfile() or not allowed(Path(item.name)): raise ValueError('Ruta inválida')
+                                  archive.extract(item,dest,filter='data')
+                          while proc.stdout.read(block): pass
+                      finally:
+                          proc.stdout.close()
+                          worker.join()
+                      if proc.wait() or failures: raise ValueError('Snapshot incompleto')
+                  for item in required:
+                      if not (dest/item).is_file(): raise ValueError('Editor incompleto')
+                  for p in dest.rglob('*'):
+                      if p.is_file():
+                          target=p.relative_to(dest)
+                          if not target.resolve().is_relative_to(Path.cwd()): raise ValueError('Ruta externa')
+                          target.parent.mkdir(parents=True,exist_ok=True)
+                          os.replace(p,target)
+              print('Editor recuperado')
+
+          if __name__=='__main__':
+              {'save':save,'restore':restore}[sys.argv[1]]()
+          PY
+          cat > "$RUNNER_TEMP/drive.sh" <<'SH'
+          set -euo pipefail
+          if [[ -z "${DRIVE_TOKEN:-}" ]]; then exit 0; fi
+          if ! command -v rclone >/dev/null; then sudo apt-get -qq update && sudo apt-get -qq install -y rclone; fi
+          export RCLONE_CONFIG_UE_TYPE=drive
+          export RCLONE_CONFIG_UE_TOKEN="$DRIVE_TOKEN"
+          export RCLONE_CONFIG_UE_ROOT_FOLDER_ID="$DRIVE_FOLDER"
+          unset DRIVE_TOKEN
+          rclone --config /dev/null --retries 2 --transfers 3 "$@" >/dev/null 2>&1
+          SH
+      - name: Recuperar Gradle de Drive si existe autorización
+        continue-on-error: true
+        timeout-minutes: 4
+        env:
+          DRIVE_TOKEN: ${{ secrets.UE_DRIVE_TOKEN }}
+          DRIVE_FOLDER: ${{ secrets.UE_DRIVE_FOLDER }}
+        run: |
+          test -n "$DRIVE_FOLDER" || exit 0
+          bash "$RUNNER_TEMP/drive.sh" copyto ue:49644972842-1-gradle.aes "$RUNNER_TEMP/49644972842-1-gradle.aes"
       - name: Verificar Gradle y preparar dependencias Android antes de compilar
         env:
           GH_TOKEN: ${{ github.token }}
@@ -101,7 +250,23 @@ jobs:
           probe() {
             ./gradle-8.13/bin/gradle --no-daemon --max-workers=3 help
           }
-          probe || { sleep 20; probe; }
+          /usr/bin/python3 - <<'PY'
+          from pathlib import Path
+          import subprocess,os,json,hashlib
+          root=Path(os.environ['RUNNER_TEMP'])
+          src=root/'49644972842-1-gradle.aes'
+          if os.environ['EXPECTED'].startswith('31140ab417a42b4d'):
+              try:
+                  if not src.exists():
+                      url='repos/'+os.environ['GITHUB_REPOSITORY']+'/releases/assets/887104601'
+                      with src.open('wb') as f:
+                          subprocess.run(['gh','api',url,'-H','Accept: application/octet-stream'],stdout=f,stderr=subprocess.DEVNULL,check=True,timeout=120)
+                  subprocess.run(['/usr/bin/python3',str(root/'restore.py'),str(src),str(root/'session.bin'),'e17e5c4060613d5f802e9c5b0b51ee87617fa9ee3c6b5d1097ecf8fa13702512',os.environ['GRADLE_USER_HOME']],check=True)
+                  print('Copia verificada de Gradle restaurada')
+              except Exception:
+                  print('Se usará la descarga ordinaria de Gradle')
+          PY
+          ./gradle-8.13/bin/gradle --offline --no-daemon --max-workers=3 help || probe || { sleep 20; probe; }
           du -sh "$GRADLE_USER_HOME/caches/modules-2"
           tar -C "$GRADLE_USER_HOME/caches" --exclude='*.lock' --exclude='gc.properties' -czf "$RUNNER_TEMP/modules.tgz" modules-2
           /usr/bin/python3 - <<'PY'
@@ -192,7 +357,33 @@ jobs:
         run: |
           source "$RUNNER_TEMP/private.sh"
           bash "$batch/RunUBT.sh" Hegemonia Android Development "-Project=$project" -SkipUBTBuild -SkipDeploy -NoUBA -MaxParallelActions=4 -NoDebugInfo -NoHotReload -NoXGE
+      - name: Buscar editor cifrado en GitHub
+        id: cache_editor
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/ue-cache
+          key: ${{ env.UE_CACHE }}-${{ env.EXPECTED }}
+      - name: Recuperar editor cifrado de Drive
+        if: steps.cache_editor.outputs.cache-hit != 'true'
+        timeout-minutes: 15
+        continue-on-error: true
+        env:
+          DRIVE_TOKEN: ${{ secrets.UE_DRIVE_TOKEN }}
+          DRIVE_FOLDER: ${{ secrets.UE_DRIVE_FOLDER }}
+        run: |
+          test -n "$DRIVE_FOLDER" || exit 0
+          bash "$RUNNER_TEMP/drive.sh" copy "ue:$UE_CACHE-$EXPECTED" "$RUNNER_TEMP/ue-cache"
+      - name: Verificar el editor antes de reutilizarlo
+        id: reuse
+        run: |
+          echo 'import unreal' > "$RUNNER_TEMP/smoke.py"
+          if test -f "$RUNNER_TEMP/ue-cache/complete" && /usr/bin/python3 "$RUNNER_TEMP/editor.py" restore && timeout 150 ue/Engine/Binaries/Linux/UnrealEditor "$GITHUB_WORKSPACE/project/Hegemonia.uproject" -run=pythonscript "-script=$RUNNER_TEMP/smoke.py" -nullrhi -unattended -nosplash > "$RUNNER_TEMP/test-editor.log" 2>&1; then
+            echo 'ok=yes' >> "$GITHUB_OUTPUT"
+          fi
+          python3 -c 'import os,shutil; shutil.rmtree(os.path.join(os.environ["RUNNER_TEMP"],"ue-cache"),ignore_errors=True)'
       - name: Compilar ShaderCompileWorker y el editor para Linux
+        if: steps.reuse.outputs.ok != 'yes' 
         run: |
           source "$RUNNER_TEMP/private.sh"
           for target in ShaderCompileWorker UnrealPak; do
@@ -215,6 +406,31 @@ jobs:
           editor="$UE_ROOT/Engine/Binaries/Linux/UnrealEditor"
           "$editor" "$project" -run=pythonscript "-script=$GITHUB_WORKSPACE/project/Art/materials.py" -unattended -nullrhi -nosplash -stdout
           for mat in Ocean Sky Hull; do test -s "project/Content/SeaMaterials/$mat.uasset"; done
+      - name: Cifrar componentes Linux del editor ya probado
+        id: snapshot
+        if: steps.reuse.outputs.ok != 'yes'
+        timeout-minutes: 12
+        continue-on-error: true
+        run: /usr/bin/python3 "$RUNNER_TEMP/editor.py" save
+      - name: Conservar editor cifrado en GitHub
+        if: steps.snapshot.outcome == 'success' && steps.cache_editor.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/ue-cache
+          key: ${{ env.UE_CACHE }}-${{ env.EXPECTED }}
+      - name: Conservar editor cifrado en Drive
+        if: steps.snapshot.outcome == 'success'
+        timeout-minutes: 15
+        continue-on-error: true
+        env:
+          DRIVE_TOKEN: ${{ secrets.UE_DRIVE_TOKEN }}
+          DRIVE_FOLDER: ${{ secrets.UE_DRIVE_FOLDER }}
+        run: |
+          test -n "$DRIVE_FOLDER" || exit 0
+          bash "$RUNNER_TEMP/drive.sh" copy "$RUNNER_TEMP/ue-cache" "ue:$UE_CACHE-$EXPECTED"
+      - name: Liberar copia temporal cifrada
+        run: python3 -c 'import os,shutil; shutil.rmtree(os.path.join(os.environ["RUNNER_TEMP"],"ue-cache"),ignore_errors=True)'
       - name: Cocinar contenido y empaquetar APK
         run: |
           source "$RUNNER_TEMP/private.sh"
