@@ -1,0 +1,142 @@
+name: Comprobar Vulkan en Ubuntu
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  comprobar:
+    if: github.event.repository.visibility == 'public'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - name: Probar Vulkan local sin instalar paquetes
+        shell: bash
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          cat > "$RUNNER_TEMP/vk_check.py" <<'PYCODE'
+          import ctypes as c
+          import ctypes.util, os, sys, subprocess, shutil
+          from pathlib import Path
+
+          if len(sys.argv)==1:
+              print('CPU',os.cpu_count(),'RAM',os.sysconf('SC_PHYS_PAGES')*os.sysconf('SC_PAGE_SIZE')//2**20,'MiB',
+                    'Disco libre',shutil.disk_usage('.').free//2**20,'MiB',flush=True)
+              choices=[('Sistema',None)]
+              for folder in ['/opt/google/chrome','/usr/lib/chromium','/opt/microsoft/msedge']:
+                  path=Path(folder,'vk_swiftshader_icd.json')
+                  if path.is_file(): choices.append((folder,str(path)))
+              for label,icd in choices:
+                  print('==',label,'==',flush=True)
+                  env=os.environ.copy()
+                  if icd: env.update(VK_ICD_FILENAMES=icd,VK_DRIVER_FILES=icd)
+                  result=subprocess.run([sys.executable,'-u',__file__,'probe'],env=env,timeout=40)
+                  if result.returncode: print('Sonda no disponible:',result.returncode,flush=True)
+              sys.exit(0)
+
+          u,b,p=c.c_uint32,c.c_uint64,c.c_void_p
+          def structure(name,fields):
+              return type(name,(c.Structure,),{'_fields_':list(zip('abcdefghijklmnopqrstuvwxyz',fields))})
+          try: vk=c.CDLL(ctypes.util.find_library('vulkan') or 'libvulkan.so.1')
+          except OSError: sys.exit('No hay cargador Vulkan')
+          def call(fn,*args):
+              ret=getattr(vk,fn)(*args)
+              if ret: sys.exit(fn+' VkResult='+str(ret))
+          def void(fn,*args):
+              f=getattr(vk,fn); f.restype=None;f(*args)
+          ref=c.byref
+          app=structure('App',[u,p,c.c_char_p,u,c.c_char_p,u,u])(0,None,b'GraphicsCheck',1,None,0,(1<<22)|(1<<12))
+          create=structure('Instance',[u,p,u,p,u,p,u,p])(1,None,0,c.addressof(app))
+          instance=p()
+          call('vkCreateInstance',ref(create),None,ref(instance))
+          count=u()
+          call('vkEnumeratePhysicalDevices',instance,ref(count),None)
+          if not count.value: sys.exit('Sin dispositivos Vulkan')
+          devices=(p*count.value)()
+          call('vkEnumeratePhysicalDevices',instance,ref(count),devices)
+          eligible=[]
+          for addr in devices:
+              physical=p(addr)
+              props=structure('Properties',[u,u,u,u,u,c.c_char*256,c.c_byte*4096])()
+              void('vkGetPhysicalDeviceProperties',physical,ref(props))
+              api=props.a
+              print('Adaptador',props.f.decode(errors='replace'),'Vulkan %d.%d.%d'%(api>>22,(api>>12)&1023,api&4095),
+                    'tipo', {1:'integrada',2:'dedicada',3:'virtual',4:'CPU'}.get(props.e,'otro'))
+              n=u()
+              void('vkGetPhysicalDeviceQueueFamilyProperties',physical,ref(n),None)
+              queues=((u*6)*n.value)()
+              void('vkGetPhysicalDeviceQueueFamilyProperties',physical,ref(n),queues)
+              for i,q in enumerate(queues):
+                  if q[0]&1 and q[1]:
+                      eligible.append((physical,i))
+                      break
+              call('vkEnumerateDeviceExtensionProperties',physical,None,ref(n),None)
+              exts=(structure('Ext',[c.c_char*256,u])*n.value)()
+              call('vkEnumerateDeviceExtensionProperties',physical,None,ref(n),exts)
+              names={item.a.decode() for item in exts}
+              print('Extensiones anunciadas:',', '.join(sorted(names.intersection({
+                 'VK_EXT_descriptor_indexing','VK_KHR_shader_atomic_int64','VK_EXT_mesh_shader',
+                 'VK_KHR_buffer_device_address','VK_EXT_shader_image_atomic_int64','VK_KHR_ray_tracing_pipeline'}))))
+          if not eligible: sys.exit('Sin cola de graficos')
+          gpu,fam=eligible[0]
+          priority=c.c_float(1)
+          queueinfo=structure('Queue',[u,p,u,u,u,p])(2,None,0,fam,1,c.addressof(priority))
+          di=structure('Device',[u,p,u,u,p,u,p,u,p,p])(3,None,0,1,c.addressof(queueinfo))
+          device=p()
+          call('vkCreateDevice',gpu,ref(di),None,ref(device))
+          queue=p()
+          void('vkGetDeviceQueue',device,fam,0,ref(queue))
+          # Vulkan RGBA8 UNORM, linear tiling, transfer destination in host-coherent memory.
+          W,H=1920,1080
+          fmt=37
+          ii=structure('Image',[u,p,u,u,u,u,u,u,u,u,u,u,u,u,u,p,u])(14,None,0,1,fmt,W,H,1,1,1,1,1,2,0,0,None,0)
+          img=p()
+          call('vkCreateImage',device,ref(ii),None,ref(img))
+          req=structure('Req',[b,b,u])()
+          void('vkGetImageMemoryRequirements',device,img,ref(req))
+          mem=structure('Mem',[u,(u*2)*32,u,c.c_byte*512])()
+          void('vkGetPhysicalDeviceMemoryProperties',gpu,ref(mem))
+          index=next((i for i in range(mem.a) if req.c&(1<<i) and mem.b[i][0]&6==6),None)
+          if index is None: sys.exit('Sin memoria visible y coherente')
+          alloc=structure('Alloc',[u,p,b,u])(5,None,req.a,index)
+          memory=p()
+          call('vkAllocateMemory',device,ref(alloc),None,ref(memory))
+          call('vkBindImageMemory',device,img,memory,b(0))
+          pool=p()
+          poolinfo=structure('Pool',[u,p,u,u])(39,None,0,fam)
+          call('vkCreateCommandPool',device,ref(poolinfo),None,ref(pool))
+          cmd=p()
+          ci=structure('Command',[u,p,p,u,u])(40,None,pool,0,1)
+          call('vkAllocateCommandBuffers',device,ref(ci),ref(cmd))
+          begin=structure('Begin',[u,p,u,p])(42,None,1,None)
+          call('vkBeginCommandBuffer',cmd,ref(begin))
+          sub=(u*5)(1,0,1,0,1)
+          Barrier=structure('Barrier',[u,p,u,u,u,u,u,u,p,u*5])
+          def barrier(src,dst,old,start,end):
+              bi=Barrier(45,None,src,dst,old,1,0xffffffff,0xffffffff,img,sub)
+              void('vkCmdPipelineBarrier',cmd,start,end,0,0,None,0,None,1,ref(bi))
+          barrier(0,4096,0,1,4096)
+          color=(c.c_float*4)(.25,.5,.75,1)
+          void('vkCmdClearColorImage',cmd,img,1,ref(color),1,ref(sub))
+          barrier(4096,8192,1,4096,16384)
+          call('vkEndCommandBuffer',cmd)
+          submit=structure('Submit',[u,p,u,p,p,u,p,u,p])(4,None,0,None,None,1,c.addressof(cmd))
+          call('vkQueueSubmit',queue,1,ref(submit),None)
+          call('vkQueueWaitIdle',queue)
+          layout=(b*5)()
+          void('vkGetImageSubresourceLayout',device,img,ref((u*3)(1,0,0)),ref(layout))
+          ptr=p()
+          call('vkMapMemory',device,memory,b(0),b(req.a),0,ref(ptr))
+          for x,y in [(0,0),(W//2,H//2),(W-1,H-1)]:
+              offset=layout[0]+layout[2]*y+x*4
+              if offset+4>req.a: sys.exit('Fuera de rango')
+              rgba=c.string_at(ptr.value+offset,4)
+              if any(abs(a-v)>1 for a,v in zip(rgba,[64,128,191,255])): sys.exit('Lectura incorrecta')
+          print('VULKAN_OK 1920x1080: color verificado en 3 puntos. Solo transferencia, sin shaders ni Unreal.')
+          void('vkUnmapMemory',device,memory)
+          void('vkDestroyCommandPool',device,pool,None)
+          void('vkDestroyImage',device,img,None)
+          void('vkFreeMemory',device,memory,None)
+          void('vkDestroyDevice',device,None)
+          void('vkDestroyInstance',instance,None)
+          PYCODE
+          python3 "$RUNNER_TEMP/vk_check.py" 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
