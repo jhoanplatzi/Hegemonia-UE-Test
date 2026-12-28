@@ -1,0 +1,215 @@
+name: Unreal 5.9 · Linux y Vulkan por CPU
+on:
+  workflow_dispatch:
+    inputs:
+      package:
+        description: SHA-256 de la entrada privada
+        required: true
+        type: string
+      draft:
+        description: Borrador privado para esta prueba
+        required: true
+        type: string
+permissions:
+  contents: write
+concurrency:
+  group: prueba-linux-vulkan
+  cancel-in-progress: false
+jobs:
+  prueba:
+    if: github.ref == 'refs/heads/main' && github.event.repository.visibility == 'public' && github.repository == 'jhoanplatzi/Hegemonia-UE-Test' && github.actor == 'jhoanplatzi' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    env:
+      DRAFT_ID: ${{ inputs.draft }}
+      EXPECTED: ${{ inputs.package }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Verificar origen y espacio libre
+        run: |
+          [[ "$DRAFT_ID" =~ ^[0-9]+$ && "$EXPECTED" =~ ^[a-f0-9]{64}$ ]]
+          df -h .
+          test "$(df -B1 --output=avail . | tail -1)" -gt 65000000000
+          git clone --quiet --depth=1 --branch 5.9.0-release --single-branch https://github.com/UnrealEngine/UnrealEngine.git ue
+          test "$(git -C ue rev-parse HEAD)" = 3eff67728f3af055923319b71972e86b39cc77bd
+      - name: Comprobar SM5 y SM6 con los perfiles del motor
+        run: |
+          ulimit -c 0
+          cat > "$RUNNER_TEMP/profile.cpp" <<'CPP'
+          // Use the unmodified Vulkan profile code that ships with Unreal Engine.
+          #include <vulkan/vulkan.h>
+          namespace VulkanRHI {
+          using ::vkCreateInstance; using ::vkCreateDevice; using ::vkGetDeviceProcAddr; using ::vkGetInstanceProcAddr;
+          using ::vkEnumerateDeviceExtensionProperties; using ::vkEnumerateInstanceExtensionProperties; using ::vkEnumerateInstanceVersion;
+          using ::vkGetPhysicalDeviceFeatures2; using ::vkGetPhysicalDeviceProperties2; using ::vkGetPhysicalDeviceFormatProperties2;
+          using ::vkGetPhysicalDeviceQueueFamilyProperties2;
+          }
+          #include "vulkan_profiles_ue.h"
+          #include <iostream>
+          int main() {
+              bool sm5=false;
+              for(const char* name: {"VP_UE_Vulkan_SM5","VP_UE_Vulkan_SM6"}) {
+                  VpProfileProperties profile{};
+                  std::strncpy(profile.profileName,name,sizeof(profile.profileName)-1);
+                  VkBool32 supported=VK_FALSE;
+                  VkResult status=vpGetInstanceProfileSupport(nullptr,&profile,&supported);
+                  std::cout<<name<<" instance="<<status<<" supported="<<supported<<std::endl;
+                  if(status!=VK_SUCCESS || !supported)continue;
+                  VkInstanceCreateInfo info{};
+                  info.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+                  VpInstanceCreateInfo setup{};
+                  setup.enabledFullProfileCount=1;
+                  setup.pEnabledFullProfiles=&profile;
+                  setup.pCreateInfo=&info;
+                  VkInstance instance=VK_NULL_HANDLE;
+                  if(vpCreateInstance(&setup,nullptr,&instance)!=VK_SUCCESS)continue;
+                  uint32_t count=0;
+                  vkEnumeratePhysicalDevices(instance,&count,nullptr);
+                  std::vector<VkPhysicalDevice> devices(count);
+                  if(count && vkEnumeratePhysicalDevices(instance,&count,devices.data())==VK_SUCCESS) {
+                      for(auto device:devices) {
+                          VkPhysicalDeviceProperties prop{};
+                          vkGetPhysicalDeviceProperties(device,&prop);
+                          supported=VK_FALSE;
+                          status=vpGetPhysicalDeviceProfileSupport(instance,device,&profile,&supported);
+                          std::cout<<name<<" "<<prop.deviceName<<" device="<<status<<" supported="<<supported<<std::endl;
+                          if(status==VK_SUCCESS && supported && std::strcmp(name,"VP_UE_Vulkan_SM5")==0) sm5=true;
+                      }
+                  }
+                  vkDestroyInstance(instance,nullptr);
+              }
+              return sm5?0:5;
+          }
+          CPP
+          path=ue/Engine/Source/ThirdParty/Vulkan
+          g++ -std=c++17 -I"$path/Include" -I"$path/profiles/include" "$RUNNER_TEMP/profile.cpp" -l:libvulkan.so.1 -o "$RUNNER_TEMP/probe"
+          for path in /opt/google/chrome /opt/microsoft/msedge /usr/lib/chromium; do
+            icd="$path/vk_swiftshader_icd.json"
+            test -f "$icd" || continue
+            if VK_DRIVER_FILES="$icd" VK_ICD_FILENAMES="$icd" "$RUNNER_TEMP/probe"; then
+              echo "DUNA_ICD=$icd" >> "$GITHUB_ENV"
+              exit 0
+            fi
+          done
+          echo "::error::El dispositivo de CPU no admite el perfil SM5 de Unreal"
+          exit 1
+      - name: Recibir entrada cifrada
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          /usr/bin/python3 - <<'PY'
+          import base64, hashlib, io, json, os, subprocess, time, zipfile
+          from pathlib import Path
+          from cryptography.hazmat.primitives import hashes,serialization
+          from cryptography.hazmat.primitives.asymmetric import rsa,padding
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          os.umask(0o077)
+          repo='repos/'+os.environ['GITHUB_REPOSITORY']
+          release=repo+'/releases/'+os.environ['DRAFT_ID']
+          def state():
+              info=json.loads(subprocess.check_output(['gh','api',release]))
+              assert info['draft'] and not info['published_at'] and info['author']['login']=='jhoanplatzi'
+              return json.loads(info['body'])
+          assert state()=={}
+          key=rsa.generate_private_key(public_exponent=65537,key_size=3072)
+          msg=dict(run=os.environ['GITHUB_RUN_ID'],attempt=os.environ['GITHUB_RUN_ATTEMPT'],commit=os.environ['GITHUB_SHA'],public=key.public_key().public_bytes(serialization.Encoding.PEM,serialization.PublicFormat.SubjectPublicKeyInfo).decode())
+          subprocess.run(['gh','api','-X','PATCH',release,'--input','-','--silent'],input=json.dumps(dict(body=json.dumps(msg),draft=True)).encode(),check=True)
+          for _ in range(120):
+              data=state()
+              if data.get('wrapped'):break
+              time.sleep(8)
+          else:raise SystemExit('Falta la entrada privada')
+          assert data['run']==msg['run'] and data['attempt']==msg['attempt']
+          secret=key.decrypt(base64.b64decode(data['wrapped']),padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
+          raw=bytearray()
+          assert 0<len(data['ids'])<=80
+          for sha in data['ids']:
+              assert len(sha)==40 and all(c in '0123456789abcdef' for c in sha)
+              blob=json.loads(subprocess.check_output(['gh','api',repo+'/git/blobs/'+sha]))
+              raw.extend(base64.b64decode(blob['content']))
+          content=AESGCM(secret).decrypt(bytes(raw[:12]),bytes(raw[12:]),b'project')
+          assert hashlib.sha256(content).hexdigest()==os.environ['EXPECTED']
+          (Path(os.environ['RUNNER_TEMP'])/'session.bin').write_bytes(secret)
+          with zipfile.ZipFile(io.BytesIO(content)) as z:
+              assert sum(i.file_size for i in z.infolist())<300000000
+              assert all(not Path(n).is_absolute() and '..' not in Path(n).parts for n in z.namelist())
+              z.extractall('project')
+          print('Entrada verificada')
+          PY
+      - name: Preparar dependencias temporales de compilación
+        working-directory: ue
+        run: |
+          chmod +x Engine/Binaries/DotNET/GitDependencies/linux-x64/GitDependencies
+          printf '%s\n' '/Engine/Source/ThirdParty/**/IOS/**' '/Engine/Build/IOS/**' >> .gitdepsignore
+          opts=(--force --no-cache --threads=8)
+          for part in Win32 Win64 Windows Mac MacOS MacOSX TVOS VisionOS HoloLens XboxOne PS4 PS5 LinuxArm64 Samples Templates FeaturePacks; do opts+=("--exclude=$part"); done
+          bash Engine/Build/BatchFiles/Linux/GitDependencies.sh "${opts[@]}" > "$RUNNER_TEMP/deps.log" 2>&1 || { tail -c 1200 "$RUNNER_TEMP/deps.log"; exit 1; }
+          find Engine/Build/BatchFiles -name "*.sh" -exec chmod +x {} +
+          bash Engine/Build/BatchFiles/Linux/SetupToolchain.sh > "$RUNNER_TEMP/clang.log" 2>&1 || { tail -c 1200 "$RUNNER_TEMP/clang.log"; exit 1; }
+          df -h .
+      - name: Compilar herramientas de Linux
+        run: |
+          mkdir -p "$HOME/.config/Unreal Engine/UnrealBuildTool"
+          cat > "$HOME/.config/Unreal Engine/UnrealBuildTool/BuildConfiguration.xml" <<'XML'
+          <Configuration xmlns="https://www.unrealengine.com/BuildConfiguration">
+            <BuildConfiguration><MaxParallelActions>4</MaxParallelActions><bAllowUBAExecutor>false</bAllowUBAExecutor></BuildConfiguration>
+          </Configuration>
+          XML
+          cat > "$RUNNER_TEMP/build.sh" <<'SH'
+          set -eo pipefail
+          batch="$GITHUB_WORKSPACE/ue/Engine/Build/BatchFiles"
+          project="$(realpath project/*.uproject)"
+          target="$(basename "$project" .uproject)Editor"
+          trap 'df -h .; free -h' EXIT
+          exec >> "$RUNNER_TEMP/private.log" 2>&1
+          SH
+          source "$RUNNER_TEMP/build.sh"
+          bash "$batch/RunUBT.sh" ShaderCompileWorker Linux Development -NoDebugInfo -NoUBA -MaxParallelActions=4
+          bash "$batch/RunUBT.sh" UnrealPak Linux Development -NoDebugInfo -NoUBA -MaxParallelActions=4 -SkipUBTBuild
+      - name: Compilar UnrealEditor y módulos privados
+        run: |
+          source "$RUNNER_TEMP/build.sh"
+          bash "$batch/RunUBT.sh" "$target" Linux Development "-Project=$project" -NoUBA -MaxParallelActions=4 -NoDebugInfo -SkipUBTBuild
+      - name: Probar el editor y capturar las vistas
+        timeout-minutes: 105
+        run: |
+          source "$RUNNER_TEMP/build.sh"
+          python3 project/Tools/Actions/runner_pc.py
+          echo 'CAPTURAS_OK=1' >> "$GITHUB_ENV"
+      - name: Devolver diagnóstico y capturas cifradas al borrador
+        if: always() && !cancelled()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          /usr/bin/python3 - <<'PY'
+          import json, os, subprocess, io, sys, zipfile
+          from pathlib import Path
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          temp=Path(os.environ['RUNNER_TEMP'])
+          if not (temp/'session.bin').exists(): sys.exit(0)
+          repo=os.environ['GITHUB_REPOSITORY']
+          info=json.loads(subprocess.check_output(['gh','api','repos/'+repo+'/releases/'+os.environ['DRAFT_ID']]))
+          assert info['draft'] and not info['published_at'] and info['author']['login']=='jhoanplatzi'
+          def send(kind,data):
+              name=f"{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}-{kind}.aes"
+              nonce=os.urandom(12)
+              out=temp/name
+              out.write_bytes(nonce+AESGCM((temp/'session.bin').read_bytes()).encrypt(nonce,data,name.encode()))
+              subprocess.run(['gh','release','upload',info['tag_name'],str(out),'-R',repo],check=True)
+          def tail(path):
+              with path.open('rb') as f:
+                  f.seek(max(0,path.stat().st_size-2000000))
+                  return f.read()
+          logs=[temp/'private.log',*Path('project/Saved/DunaRender').glob('*/*.log'),*Path('project/Saved/Logs').glob('*.log')]
+          send('log',b'\n'.join(tail(p) for p in logs if p.is_file() and not p.is_symlink()))
+          if os.environ.get('CAPTURAS_OK')=='1':
+              report=next(Path('project/Saved/DunaRender').glob('*/resultado.json'))
+              files=sorted(report.parent.glob('*.png'))
+              assert len(files)==4
+              payload=io.BytesIO()
+              with zipfile.ZipFile(payload,'w') as z:
+                  for path in files:z.write(path,path.name)
+              send('png',payload.getvalue())
+          PY
