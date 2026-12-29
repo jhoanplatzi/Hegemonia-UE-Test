@@ -174,9 +174,70 @@ jobs:
           bash "$batch/RunUBT.sh" "$target" Linux Development "-Project=$project" -NoUBA -MaxParallelActions=4 -NoDebugInfo -SkipUBTBuild
       - name: Probar el editor y capturar las vistas
         timeout-minutes: 105
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          cat > "$RUNNER_TEMP/checkpoints.py" <<'PY'
+          import json, os, subprocess, sys, time
+          from pathlib import Path
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+          os.umask(0o077)
+          temp=Path(os.environ['RUNNER_TEMP'])
+          repo=os.environ['GITHUB_REPOSITORY']
+          run=os.environ['GITHUB_RUN_ID']
+          attempt=os.environ['GITHUB_RUN_ATTEMPT']
+          draft=os.environ['DRAFT_ID']
+          cipher=AESGCM((temp/'session.bin').read_bytes())
+          done=set()
+
+          def send(index, data):
+              release='repos/'+repo+'/releases/'+draft
+              info=json.loads(subprocess.check_output(['gh','api',release],timeout=25))
+              if not (info['draft'] and not info['published_at'] and info['author']['login']=='jhoanplatzi'):
+                  raise SystemExit('Destino no válido')
+              meta=json.loads(info['body'])
+              if (meta['run'],meta['attempt'],meta['sha'])!=(run,attempt,os.environ['EXPECTED']):
+                  raise SystemExit('Entrada de otra ejecución')
+              name=f'{run}-{attempt}-view{index}.aes'
+              if any(a['name']==name and a['state']=='uploaded' for a in info['assets']):
+                  return
+              nonce=os.urandom(12)
+              out=temp/name
+              out.write_bytes(nonce+cipher.encrypt(nonce,data,name.encode()))
+              subprocess.run(['gh','release','upload',info['tag_name'],str(out),'-R',repo],check=True,timeout=60)
+
+          def collect():
+              for path in sorted(Path('project/Saved/DunaRender').glob('*/0[1-4]-*.png')):
+                  index=path.name[:2]
+                  if index in done or path.is_symlink() or not path.is_file():
+                      continue
+                  try:
+                      if path.stat().st_size>16*1024*1024: continue
+                      data=path.read_bytes()
+                      if not (data.startswith(bytes.fromhex('89504e470d0a1a0a')) and
+                              data.endswith(bytes.fromhex('0000000049454e44ae426082'))):
+                          continue
+                      send(index,data)
+                      done.add(index)
+                  except (OSError,subprocess.SubprocessError,ValueError):
+                      continue
+
+          if __name__=='__main__':
+              while True:
+                  collect()
+                  if len(done)==4 or '--watch' not in sys.argv or (temp/'render-ended').exists(): break
+                  time.sleep(6)
+          PY
+          /usr/bin/python3 -I "$RUNNER_TEMP/checkpoints.py" --watch > "$RUNNER_TEMP/transfer.log" 2>&1 &
+          sender=$!
+          unset GH_TOKEN
           source "$RUNNER_TEMP/build.sh"
-          python3 project/Tools/Actions/runner_pc.py
+          status=0
+          python3 project/Tools/Actions/runner_pc.py || status=$?
+          touch "$RUNNER_TEMP/render-ended"
+          wait "$sender" || true
+          if [[ "$status" -ne 0 ]]; then exit "$status"; fi
           echo 'CAPTURAS_OK=1' >> "$GITHUB_ENV"
       - name: Devolver diagnóstico y capturas cifradas al borrador
         if: always() && !cancelled()
@@ -202,6 +263,8 @@ jobs:
               with path.open('rb') as f:
                   f.seek(max(0,path.stat().st_size-2000000))
                   return f.read()
+          if (temp/'checkpoints.py').is_file():
+              subprocess.run(['/usr/bin/python3','-I',str(temp/'checkpoints.py')],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
           logs=[temp/'private.log',*Path('project/Saved/DunaRender').glob('*/*.log'),*Path('project/Saved/Logs').glob('*.log')]
           send('log',b'\n'.join(tail(p) for p in logs if p.is_file() and not p.is_symlink()))
           if os.environ.get('CAPTURAS_OK')=='1':
